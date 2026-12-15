@@ -1,0 +1,22 @@
+# Mantém o BBB "acordado" no Render.
+#
+# No plano grátis, o Render desliga o app depois de 15 minutos sem ninguém usar, e a próxima
+# pessoa que abre espera 30-60 segundos. Este robô do próprio GitHub (grátis) dá um "oi" no app
+# a cada 10 minutos, então ele nunca chega a dormir e abre rápido sempre.
+#
+# Pra desligar: no GitHub, aba "Actions" → "Manter o BBB acordado" → "..." → "Disable workflow".
+name: Manter o BBB acordado
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Dar um oi no app
+        run: |
+          curl -fsS --max-time 90 --retry 2 https://bbb-diario-leitura.onrender.com/api/health || true

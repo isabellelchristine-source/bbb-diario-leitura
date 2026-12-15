@@ -1,15 +1,22 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
 export function newId(prefix = '') {
   return (prefix ? prefix + '_' : '') + crypto.randomBytes(12).toString('hex');
 }
 
 export function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
-  });
+  const text = JSON.stringify(data);
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', Vary: 'Accept-Encoding' };
+  let body = text;
+  // respostas grandes (ex: a estante inteira) vão comprimidas — chegam bem mais rápido no 4G.
+  // `res.acceptsGzip` é marcado pelo server.js no começo de cada requisição.
+  if (res.acceptsGzip && text.length > 1024) {
+    body = zlib.gzipSync(text);
+    headers['Content-Encoding'] = 'gzip';
+  }
+  headers['Content-Length'] = Buffer.byteLength(body);
+  res.writeHead(status, headers);
   res.end(body);
 }
 

@@ -1,8 +1,10 @@
-import db from './db.js';
+import db, { byIds } from './db.js';
 
-async function joinBook(ub) {
-  const book = await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]);
-  return { ...ub, book };
+// Junta o livro (tabela books) em cada linha da estante — tudo numa consulta só, em vez de
+// uma consulta por livro (com 200+ livros isso fazia a estante demorar muito no Turso).
+export async function attachBooks(rows) {
+  const books = await byIds('books', rows.map((r) => r.book_id));
+  return rows.map((ub) => ({ ...ub, book: books.get(ub.book_id) }));
 }
 
 export async function getUserBooks(userId, status) {
@@ -12,12 +14,15 @@ export async function getUserBooks(userId, status) {
   } else {
     rows = await db.all('SELECT * FROM user_books WHERE user_id = ? ORDER BY updated_at DESC', [userId]);
   }
-  return Promise.all(rows.map(joinBook));
+  return attachBooks(rows);
 }
 
 export async function computeStats(userId) {
-  const all = await getUserBooks(userId);
   const year = new Date().getFullYear();
+  const [all, goalRow] = await Promise.all([
+    getUserBooks(userId),
+    db.get('SELECT * FROM goals WHERE user_id = ? AND year = ?', [userId, year]),
+  ]);
 
   const read = all.filter((b) => b.status === 'lido');
   const reading = all.filter((b) => b.status === 'lendo');
@@ -35,8 +40,6 @@ export async function computeStats(userId) {
   const totalPagesRead = read.reduce((s, b) => s + (b.book?.total_pages || 0), 0)
     + reading.reduce((s, b) => s + (b.current_page || 0), 0);
   const pagesThisYear = readThisYear.reduce((s, b) => s + (b.book?.total_pages || 0), 0);
-
-  const goalRow = await db.get('SELECT * FROM goals WHERE user_id = ? AND year = ?', [userId, year]);
 
   return {
     total_read: read.length,
@@ -56,5 +59,5 @@ export async function computeStats(userId) {
 
 export async function currentlyReading(userId) {
   const rows = await db.all("SELECT * FROM user_books WHERE user_id = ? AND status = 'lendo' ORDER BY updated_at DESC", [userId]);
-  return Promise.all(rows.map(joinBook));
+  return attachBooks(rows);
 }

@@ -59,9 +59,11 @@ function journalEntryHtml(entry, myBookMap, revealed) {
     </div>`;
 }
 
-export async function renderHome(view) {
+export async function renderHome(view, opts = {}) {
   const myToken = getRenderToken();
-  view.innerHTML = `<p class="muted" style="text-align:center;padding:40px 0">carregando seu feed... 📖</p>`;
+  // Atualização silenciosa (depois de comentar/reagir): mantém a tela e a rolagem no lugar,
+  // em vez de piscar "carregando..." e voltar pro topo.
+  if (!opts.quiet) view.innerHTML = `<p class="muted" style="text-align:center;padding:40px 0">carregando seu feed... 📖</p>`;
 
   const [feed, myBooks] = await Promise.all([
     api.get('/feed'),
@@ -70,6 +72,7 @@ export async function renderHome(view) {
   // Se já saiu dessa aba antes dessas chamadas terminarem, não escreve conteúdo
   // antigo por cima da tela que a pessoa está vendo agora.
   if (getRenderToken() !== myToken) return;
+  const refresh = () => renderHome(view, { quiet: true });
 
   const myBookMap = {};
   myBooks.user_books.forEach((ub) => { myBookMap[ub.book_id] = ub; });
@@ -109,6 +112,7 @@ export async function renderHome(view) {
     && myReading && friendReading && myReading.books.length && friendReading.books.length
     && myReading.books[0].book_id === friendReading.books[0].book_id;
 
+  const scrollBefore = window.scrollY;
   view.innerHTML = `
     ${heroHtml(myReading, true)}
     ${heroHtml(friendReading, false)}
@@ -149,13 +153,13 @@ export async function renderHome(view) {
   view.querySelectorAll('[data-action="update-progress"]').forEach((btn) => {
     btn.onclick = () => {
       const ub = myReading.books.find((b) => b.id === btn.dataset.ub);
-      openUpdateProgressModal(ub, () => renderHome(view));
+      openUpdateProgressModal(ub, () => refresh());
     };
   });
   view.querySelectorAll('[data-action="journal"]').forEach((btn) => {
     btn.onclick = () => {
       const ub = myReading.books.find((b) => b.id === btn.dataset.ub);
-      openJournalModal(ub, () => renderHome(view));
+      openJournalModal(ub, () => refresh());
     };
   });
   view.querySelectorAll('[data-action="view-book"]').forEach((el) => {
@@ -171,26 +175,27 @@ export async function renderHome(view) {
         if (!el.dataset.openBook) return;
         el.onclick = () => navigate(`/book/${el.dataset.openBook}`);
       });
-      attachReactionHandlers(view, feed);
-      attachCommentHandlers(view, () => renderHome(view));
-      attachJournalActionHandlers(view, feed.recent_journal, () => renderHome(view));
+      attachReactionHandlers(view, refresh);
+      attachCommentHandlers(view, () => refresh());
+      attachJournalActionHandlers(view, feed.recent_journal, () => refresh());
     };
   });
   view.querySelectorAll('[data-open-book]').forEach((el) => {
     if (!el.dataset.openBook) return;
     el.onclick = () => navigate(`/book/${el.dataset.openBook}`);
   });
-  attachReactionHandlers(view, feed);
-  attachCommentHandlers(view, () => renderHome(view));
-  attachJournalActionHandlers(view, feed.recent_journal, () => renderHome(view));
+  attachReactionHandlers(view, refresh);
+  attachCommentHandlers(view, () => refresh());
+  attachJournalActionHandlers(view, feed.recent_journal, () => refresh());
+  if (opts.quiet) window.scrollTo(0, scrollBefore);
 }
 
-function attachReactionHandlers(view, feed) {
+function attachReactionHandlers(view, refresh) {
   view.querySelectorAll('[data-react]').forEach((btn) => {
     btn.onclick = async () => {
       try {
         await api.post('/reactions', { journal_id: btn.dataset.react, emoji: btn.dataset.emoji });
-        renderHome(view);
+        refresh();
       } catch (e) { toast(e.message); }
     };
   });
@@ -207,7 +212,7 @@ function attachReactionHandlers(view, feed) {
         b.onclick = async () => {
           try {
             await api.post('/reactions', { journal_id: btn.dataset.addReaction, emoji: b.dataset.emoji });
-            renderHome(view);
+            refresh();
           } catch (e) { toast(e.message); }
         };
       });

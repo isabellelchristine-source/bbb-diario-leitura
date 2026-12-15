@@ -9,17 +9,22 @@ import { renderStats } from './views/stats.js';
 import { renderNotifications } from './views/notifications.js';
 import { api } from './api.js';
 import { toast } from './components.js';
+import { initDictation } from './dictation.js';
 
 const appEl = document.getElementById('app');
 let navListenerBound = false;
 
 async function boot() {
-  const user = await bootstrapSession();
+  // pede "quem sou eu" e "quem são as usuárias" ao mesmo tempo, pra abrir mais rápido
+  const [user, users] = await Promise.all([
+    bootstrapSession(),
+    loadAllUsers().catch(() => null),
+  ]);
   if (!user) {
     renderLoginScreen();
     return;
   }
-  await loadAllUsers();
+  if (!users) await loadAllUsers();
   renderShell();
 }
 
@@ -149,4 +154,5 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+initDictation();
 boot();

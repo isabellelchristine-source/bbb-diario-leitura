@@ -31,17 +31,24 @@ function toPlainRows(resultSet) {
   });
 }
 
+// Contador simples de consultas (só pra diagnóstico: rode com BBB_DEBUG_QUERIES=1 pra ver no
+// terminal quantas consultas cada tela faz).
+export const metrics = { queries: 0 };
+
 export const db = {
   async get(sql, args = []) {
+    metrics.queries += 1;
     const result = await client.execute({ sql, args });
     const rows = toPlainRows(result);
     return rows[0];
   },
   async all(sql, args = []) {
+    metrics.queries += 1;
     const result = await client.execute({ sql, args });
     return toPlainRows(result);
   },
   async run(sql, args = []) {
+    metrics.queries += 1;
     const result = await client.execute({ sql, args });
     return { lastInsertRowid: result.lastInsertRowid, rowsAffected: result.rowsAffected };
   },
@@ -56,6 +63,39 @@ export const db = {
     }
   },
 };
+
+// Busca várias linhas de uma vez pelo id (em vez de uma consulta por linha) e devolve um Map
+// id -> linha. No Turso cada consulta é uma ida e volta pela internet, então juntar tudo numa
+// consulta só é o que deixa as telas rápidas. `table` é sempre um nome fixo escrito no código.
+export async function byIds(table, ids) {
+  const unique = [...new Set(ids.filter((x) => x !== null && x !== undefined && x !== ''))];
+  const map = new Map();
+  for (let i = 0; i < unique.length; i += 400) {
+    const chunk = unique.slice(i, i + 400);
+    const rows = await db.all(`SELECT * FROM ${table} WHERE id IN (${chunk.map(() => '?').join(',')})`, chunk);
+    for (const r of rows) map.set(r.id, r);
+  }
+  return map;
+}
+
+// Igual ao byIds, mas agrupa por uma coluna que não é o id (ex: todas as reações de várias
+// anotações). Devolve Map valor -> lista de linhas, já na ordem pedida em `orderBy`.
+export async function groupedBy(table, column, values, orderBy = 'rowid ASC') {
+  const unique = [...new Set(values.filter((x) => x !== null && x !== undefined && x !== ''))];
+  const map = new Map();
+  for (let i = 0; i < unique.length; i += 400) {
+    const chunk = unique.slice(i, i + 400);
+    const rows = await db.all(
+      `SELECT * FROM ${table} WHERE ${column} IN (${chunk.map(() => '?').join(',')}) ORDER BY ${orderBy}`,
+      chunk,
+    );
+    for (const r of rows) {
+      if (!map.has(r[column])) map.set(r[column], []);
+      map.get(r[column]).push(r);
+    }
+  }
+  return map;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (

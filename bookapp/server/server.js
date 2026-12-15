@@ -4,10 +4,12 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import db, { initDb } from './db.js';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import db, { initDb, byIds, groupedBy, metrics } from './db.js';
 import { hashPassword, verifyPassword, createSession, getUserFromToken, destroySession, publicUser } from './auth.js';
 import { sendJson, readBody, getToken, newId, nowIso, redactReview } from './util.js';
-import { computeStats, currentlyReading, getUserBooks } from './stats.js';
+import { computeStats, currentlyReading, getUserBooks, attachBooks } from './stats.js';
 import { searchGoogleBooks, searchOpenLibrary } from './bookSources.js';
 import { buildNotifications } from './notifications.js';
 import { saveSubscription, removeSubscription, sendPushToUser, getVapidPublicKey, pushEnabled } from './push.js';
@@ -28,30 +30,58 @@ const MIME = {
   '.webmanifest': 'application/manifest+json',
 };
 
+// Arquivos do app (HTML/CSS/JS/ícones). Ficam guardados em memória já comprimidos, e o
+// navegador recebe um "carimbo" (ETag) de cada um: na próxima vez ele só pergunta "mudou?" e,
+// se não mudou, o servidor responde "não" sem mandar o arquivo de novo. Continua sem risco de
+// versão antiga — qualquer arquivo novo tem carimbo novo e é baixado na hora.
+const staticCache = new Map(); // caminho -> { mtimeMs, etag, raw, gz }
+const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.svg', '.webmanifest']);
+
+function loadStatic(filePath) {
+  let stat;
+  try { stat = fs.statSync(filePath); } catch (e) { return null; }
+  if (!stat.isFile()) return null;
+  const cached = staticCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) return cached;
+  const raw = fs.readFileSync(filePath);
+  const ext = path.extname(filePath);
+  const entry = {
+    mtimeMs: stat.mtimeMs,
+    etag: `"${crypto.createHash('sha1').update(raw).digest('base64url')}"`,
+    raw,
+    gz: COMPRESSIBLE.has(ext) ? zlib.gzipSync(raw) : null,
+    type: MIME[ext] || 'application/octet-stream',
+  };
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
 function serveStatic(req, res, pathname) {
   let filePath = pathname === '/' ? '/index.html' : pathname;
   filePath = path.join(CLIENT_DIR, filePath);
   if (!filePath.startsWith(CLIENT_DIR)) {
     res.writeHead(403); res.end(); return;
   }
-  fs.readFile(filePath, (err, data) => {
-    if (err) {
-      // SPA fallback -> index.html for client-side routes
-      fs.readFile(path.join(CLIENT_DIR, 'index.html'), (err2, data2) => {
-        if (err2) { res.writeHead(404); res.end('Not found'); return; }
-        res.writeHead(200, { 'Content-Type': MIME['.html'] });
-        res.end(data2);
-      });
-      return;
-    }
-    const ext = path.extname(filePath);
-    // nunca deixa o navegador guardar HTML/CSS/JS em cache — sempre pega a versão mais nova.
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-cache, no-store, must-revalidate',
-    });
-    res.end(data);
-  });
+  // SPA fallback -> index.html para rotas do app
+  const entry = loadStatic(filePath) || loadStatic(path.join(CLIENT_DIR, 'index.html'));
+  if (!entry) { res.writeHead(404); res.end('Not found'); return; }
+
+  const headers = {
+    'Content-Type': entry.type,
+    // "no-cache" = pode guardar, mas sempre confere com o servidor antes de usar.
+    'Cache-Control': 'no-cache',
+    ETag: entry.etag,
+    Vary: 'Accept-Encoding',
+  };
+  if (req.headers['if-none-match'] === entry.etag) {
+    res.writeHead(304, headers); res.end(); return;
+  }
+  const wantsGzip = entry.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  const body = wantsGzip ? entry.gz : entry.raw;
+  if (wantsGzip) headers['Content-Encoding'] = 'gzip';
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 async function requireAuth(req, res) {
@@ -101,7 +131,45 @@ async function notifyOthers(actingUser, { title, body, bookId, focus }) {
   } catch (e) { console.error('erro ao notificar:', e.message || e); }
 }
 
+// Completa uma lista de anotações do diário com livro, reações e comentários — com poucas
+// consultas no total (antes era uma consulta por anotação, por reação e por comentário).
+async function enrichJournal(rows) {
+  const ids = rows.map((r) => r.id);
+  const [ubs, reactionsBy, commentsBy] = await Promise.all([
+    byIds('user_books', rows.map((r) => r.user_book_id)),
+    groupedBy('reactions', 'journal_id', ids),
+    groupedBy('comments', 'journal_id', ids, 'created_at ASC, rowid ASC'),
+  ]);
+  const allComments = [...commentsBy.values()].flat();
+  const [books, commenters] = await Promise.all([
+    byIds('books', [...ubs.values()].map((ub) => ub.book_id)),
+    byIds('users', allComments.map((c) => c.user_id)),
+  ]);
+  return rows.map((r) => {
+    const ub = ubs.get(r.user_book_id);
+    const book = ub ? books.get(ub.book_id) : null;
+    const comments = (commentsBy.get(r.id) || []).map((c) => ({ ...c, user: publicUser(commenters.get(c.user_id)) }));
+    return { ...r, book, reactions: reactionsBy.get(r.id) || [], comments, book_id: ub ? ub.book_id : null };
+  });
+}
+
+// Cartas feitas no Canva podem ter sido salvas como arquivo inteiro (PDF/imagem) dentro do
+// banco — às vezes vários MB. Nas listas (estante, Home) isso não aparece na tela, então não
+// mandamos o arquivo: só avisamos que existe (has_canva). A página do livro busca a carta
+// completa separadamente quando precisa mostrar.
+function lightenUserBook(ub) {
+  if (ub && typeof ub.canva_url === 'string' && ub.canva_url.startsWith('data:') && ub.canva_url.length > 2000) {
+    return { ...ub, canva_url: '', has_canva: true };
+  }
+  return ub;
+}
+
 const server = http.createServer(async (req, res) => {
+  res.acceptsGzip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  const queriesAtStart = metrics.queries;
+  if (process.env.BBB_DEBUG_QUERIES && req.url.startsWith('/api/')) {
+    res.on('finish', () => console.log(`[consultas] ${req.method} ${req.url} -> ${metrics.queries - queriesAtStart}`));
+  }
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
     const { pathname } = url;
@@ -116,6 +184,9 @@ const server = http.createServer(async (req, res) => {
     if (!pathname.startsWith('/api/')) {
       return serveStatic(req, res, pathname);
     }
+
+    // Usado só pra manter o servidor acordado (não toca no banco).
+    if (pathname === '/api/health') return sendJson(res, 200, { ok: true });
 
     // ---------- AUTH ----------
     if (pathname === '/api/auth/register' && method === 'POST') {
@@ -171,12 +242,12 @@ const server = http.createServer(async (req, res) => {
       const username = decodeURIComponent(userMatch[1]);
       const user = await db.get('SELECT * FROM users WHERE username = ?', [username]);
       if (!user) return sendJson(res, 404, { error: 'usuária não encontrada' });
-      const viewer = await optionalUser(req);
-      const stats = await computeStats(user.id);
-      stats.best_book = redactReview(stats.best_book, viewer?.id);
-      stats.worst_book = redactReview(stats.worst_book, viewer?.id);
-      const reading = await currentlyReading(user.id);
-      return sendJson(res, 200, { user: publicUser(user), stats, currently_reading: reading });
+      const [viewer, stats, reading] = await Promise.all([
+        optionalUser(req), computeStats(user.id), currentlyReading(user.id),
+      ]);
+      stats.best_book = lightenUserBook(redactReview(stats.best_book, viewer?.id));
+      stats.worst_book = lightenUserBook(redactReview(stats.worst_book, viewer?.id));
+      return sendJson(res, 200, { user: publicUser(user), stats, currently_reading: reading.map(lightenUserBook) });
     }
 
     if (pathname === '/api/users/me' && method === 'PATCH') {
@@ -274,9 +345,8 @@ const server = http.createServer(async (req, res) => {
       const userId = url.searchParams.get('user_id');
       const status = url.searchParams.get('status');
       if (!userId) return sendJson(res, 400, { error: 'informe user_id' });
-      const viewer = await optionalUser(req);
-      const list = await getUserBooks(userId, status);
-      const rows = list.map((ub) => redactReview(ub, viewer?.id));
+      const [viewer, list] = await Promise.all([optionalUser(req), getUserBooks(userId, status)]);
+      const rows = list.map((ub) => lightenUserBook(redactReview(ub, viewer?.id)));
       return sendJson(res, 200, { user_books: rows });
     }
 
@@ -386,17 +456,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         rows = await db.all('SELECT * FROM journal_entries ORDER BY created_at DESC LIMIT ?', [limit]);
       }
-      const enriched = await Promise.all(rows.map(async (r) => {
-        const ub = await db.get('SELECT * FROM user_books WHERE id = ?', [r.user_book_id]);
-        const book = ub ? await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]) : null;
-        const reactions = await db.all('SELECT * FROM reactions WHERE journal_id = ?', [r.id]);
-        const commentRows = await db.all('SELECT * FROM comments WHERE journal_id = ? ORDER BY created_at ASC', [r.id]);
-        const comments = await Promise.all(commentRows.map(async (c) => {
-          const commenter = await db.get('SELECT * FROM users WHERE id = ?', [c.user_id]);
-          return { ...c, user: publicUser(commenter) };
-        }));
-        return { ...r, book, reactions, comments, book_id: ub ? ub.book_id : null };
-      }));
+      const enriched = await enrichJournal(rows);
       return sendJson(res, 200, { entries: enriched });
     }
 
@@ -499,10 +559,8 @@ const server = http.createServer(async (req, res) => {
       const userBookId = url.searchParams.get('user_book_id');
       if (!userBookId) return sendJson(res, 400, { error: 'informe user_book_id' });
       const rows = await db.all('SELECT * FROM review_comments WHERE user_book_id = ? ORDER BY created_at ASC', [userBookId]);
-      const comments = await Promise.all(rows.map(async (c) => {
-        const commenter = await db.get('SELECT * FROM users WHERE id = ?', [c.user_id]);
-        return { ...c, user: publicUser(commenter) };
-      }));
+      const commenters = await byIds('users', rows.map((c) => c.user_id));
+      const comments = rows.map((c) => ({ ...c, user: publicUser(commenters.get(c.user_id)) }));
       return sendJson(res, 200, { comments });
     }
 
@@ -615,48 +673,45 @@ const server = http.createServer(async (req, res) => {
     // ---------- STATS ----------
     const statsMatch = pathname.match(/^\/api\/stats\/([^/]+)$/);
     if (statsMatch && method === 'GET') {
-      const viewer = await optionalUser(req);
-      const stats = await computeStats(statsMatch[1]);
-      stats.best_book = redactReview(stats.best_book, viewer?.id);
-      stats.worst_book = redactReview(stats.worst_book, viewer?.id);
+      const [viewer, stats] = await Promise.all([optionalUser(req), computeStats(statsMatch[1])]);
+      stats.best_book = lightenUserBook(redactReview(stats.best_book, viewer?.id));
+      stats.worst_book = lightenUserBook(redactReview(stats.worst_book, viewer?.id));
       return sendJson(res, 200, { stats });
     }
 
     // ---------- FEED (home) ----------
     if (pathname === '/api/feed' && method === 'GET') {
-      const viewer = await optionalUser(req);
-      const users = await db.all('SELECT * FROM users ORDER BY created_at ASC');
-      const reading = await Promise.all(users.map(async (u) => ({ user: publicUser(u), books: await currentlyReading(u.id) })));
-      const recentJournalRows = await db.all('SELECT * FROM journal_entries ORDER BY created_at DESC LIMIT 15');
-      const recentJournal = await Promise.all(recentJournalRows.map(async (r) => {
-        const ub = await db.get('SELECT * FROM user_books WHERE id = ?', [r.user_book_id]);
-        const book = ub ? await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]) : null;
-        const u = users.find((x) => x.id === r.user_id);
-        const reactions = await db.all('SELECT * FROM reactions WHERE journal_id = ?', [r.id]);
-        // Os comentários também precisam vir aqui — sem isso, um comentário existente só
-        // aparecia dentro da página do livro, nunca na Home, dando a impressão de que ele
-        // tinha sumido ou não tinha sido enviado de verdade.
-        const commentRows = await db.all('SELECT * FROM comments WHERE journal_id = ? ORDER BY created_at ASC', [r.id]);
-        const comments = await Promise.all(commentRows.map(async (c) => {
-          const commenter = await db.get('SELECT * FROM users WHERE id = ?', [c.user_id]);
-          return { ...c, user: publicUser(commenter) };
-        }));
-        return { ...r, book, user: publicUser(u), reactions, comments };
-      }));
+      // Tudo que não depende de outra coisa sai ao mesmo tempo, pra Home abrir rápido.
+      const [viewer, users, recentJournalRows, finishedRows] = await Promise.all([
+        optionalUser(req),
+        db.all('SELECT * FROM users ORDER BY created_at ASC'),
+        db.all('SELECT * FROM journal_entries ORDER BY created_at DESC LIMIT 15'),
+        db.all("SELECT * FROM user_books WHERE status = 'lido' ORDER BY finish_date DESC LIMIT 20"),
+      ]);
+      const readingRows = await db.all("SELECT * FROM user_books WHERE status = 'lendo' ORDER BY updated_at DESC");
       // "Últimos livros finalizados" mostra prioritariamente os da amiga — ver o que
       // você mesma já sabe que leu é menos interessante do que ver a novidade dela.
-      let recentlyFinishedRows = await db.all("SELECT * FROM user_books WHERE status = 'lido' ORDER BY finish_date DESC LIMIT 20");
+      let recentlyFinishedRows = finishedRows;
       if (viewer) {
         const friendRows = recentlyFinishedRows.filter((r) => r.user_id !== viewer.id);
         recentlyFinishedRows = (friendRows.length ? friendRows : recentlyFinishedRows).slice(0, 10);
       } else {
         recentlyFinishedRows = recentlyFinishedRows.slice(0, 10);
       }
-      const recentlyFinished = await Promise.all(recentlyFinishedRows.map(async (r) => {
-        const book = await db.get('SELECT * FROM books WHERE id = ?', [r.book_id]);
-        const u = users.find((x) => x.id === r.user_id);
-        return { ...r, book, user: publicUser(u) };
+      const [readingWithBooks, journalEnriched, finishedWithBooks] = await Promise.all([
+        attachBooks(readingRows),
+        // Os comentários também precisam vir aqui — sem isso, um comentário existente só
+        // aparecia dentro da página do livro, nunca na Home.
+        enrichJournal(recentJournalRows),
+        attachBooks(recentlyFinishedRows),
+      ]);
+      const userById = new Map(users.map((u) => [u.id, u]));
+      const reading = users.map((u) => ({
+        user: publicUser(u),
+        books: readingWithBooks.filter((ub) => ub.user_id === u.id).map(lightenUserBook),
       }));
+      const recentJournal = journalEnriched.map((e) => ({ ...e, user: publicUser(userById.get(e.user_id)) }));
+      const recentlyFinished = finishedWithBooks.map((r) => lightenUserBook({ ...r, user: publicUser(userById.get(r.user_id)) }));
       return sendJson(res, 200, { reading, recent_journal: recentJournal, recently_finished: recentlyFinished });
     }
 
@@ -733,16 +788,15 @@ const server = http.createServer(async (req, res) => {
         byBook[r.book_id] = byBook[r.book_id] || [];
         byBook[r.book_id].push(r);
       }
-      const together = await Promise.all(
-        Object.entries(byBook).filter(([, arr]) => arr.length > 1).map(async ([bookId, arr]) => {
-          const book = await db.get('SELECT * FROM books WHERE id = ?', [bookId]);
-          const readers = await Promise.all(arr.map(async (r) => {
-            const u = await db.get('SELECT * FROM users WHERE id = ?', [r.user_id]);
-            return { user: publicUser(u), user_book: r };
-          }));
-          return { book, readers };
-        }),
-      );
+      const shared = Object.entries(byBook).filter(([, arr]) => arr.length > 1);
+      const [books, users] = await Promise.all([
+        byIds('books', shared.map(([bookId]) => bookId)),
+        byIds('users', shared.flatMap(([, arr]) => arr.map((r) => r.user_id))),
+      ]);
+      const together = shared.map(([bookId, arr]) => ({
+        book: books.get(bookId),
+        readers: arr.map((r) => ({ user: publicUser(users.get(r.user_id)), user_book: lightenUserBook(r) })),
+      }));
       return sendJson(res, 200, { together });
     }
 

@@ -12,32 +12,42 @@ function spoilerBlocked(entry, myPage, iAmReadingIt) {
   return (entry.page || 0) > (myPage || 0);
 }
 
-export async function renderBook(view, bookId, focus) {
+export async function renderBook(view, bookId, focus, opts = {}) {
   const myToken = getRenderToken();
-  view.innerHTML = `<p class="muted" style="text-align:center;padding:40px 0">abrindo o livro... 📖</p>`;
-
-  const { book } = await api.get(`/books/${bookId}`);
-  const { user_books: myAll } = await api.get(`/user-books?user_id=${state.currentUser.id}`);
-  const myUb = myAll.find((ub) => ub.book_id === bookId) || null;
-
+  // Numa atualização "silenciosa" (depois de comentar, reagir, editar...) a tela atual fica
+  // onde está até o conteúdo novo chegar — sem isso, ela piscava "abrindo o livro..." e
+  // voltava pro topo da página.
+  if (!opts.quiet) view.innerHTML = `<p class="muted" style="text-align:center;padding:40px 0">abrindo o livro... 📖</p>`;
   const friend = state.allUsers.find((u) => u.id !== state.currentUser.id);
-  let friendUb = null;
-  if (friend) {
-    const { user_books: friendAll } = await api.get(`/user-books?user_id=${friend.id}`);
-    friendUb = friendAll.find((ub) => ub.book_id === bookId) || null;
-  }
+  // Tudo que não depende de outra coisa é pedido ao mesmo tempo (antes era um pedido por vez).
+  const [{ book }, { user_books: myAll }, friendAll] = await Promise.all([
+    api.get(`/books/${bookId}`),
+    api.get(`/user-books?user_id=${state.currentUser.id}`),
+    friend ? api.get(`/user-books?user_id=${friend.id}`).then((r) => r.user_books) : Promise.resolve([]),
+  ]);
+  let myUb = myAll.find((ub) => ub.book_id === bookId) || null;
+  let friendUb = friendAll.find((ub) => ub.book_id === bookId) || null;
 
-  let myJournal = [];
-  let friendJournal = [];
-  if (myUb) myJournal = (await api.get(`/journal?user_book_id=${myUb.id}`)).entries;
-  if (friendUb) friendJournal = (await api.get(`/journal?user_book_id=${friendUb.id}`)).entries;
-
-  let myReviewComments = [];
-  let friendReviewComments = [];
-  if (myUb && (myUb.review_text || myUb.canva_url)) myReviewComments = (await api.get(`/review-comments?user_book_id=${myUb.id}`)).comments;
-  if (friendUb && (friendUb.review_text || friendUb.canva_url)) friendReviewComments = (await api.get(`/review-comments?user_book_id=${friendUb.id}`)).comments;
+  // A lista da estante vem "leve" (sem o arquivo da carta do Canva). Aqui na página do livro
+  // a carta aparece, então busca a versão completa só desse livro.
+  const full = (ub) => (ub && ub.has_canva ? api.get(`/user-books/${ub.id}`).then((r) => r.user_book) : Promise.resolve(ub));
+  const hasLetter = (ub) => ub && (ub.review_text || ub.canva_url || ub.has_canva);
+  const [myFull, friendFull, myJ, friendJ, myRC, friendRC] = await Promise.all([
+    full(myUb),
+    full(friendUb),
+    myUb ? api.get(`/journal?user_book_id=${myUb.id}`) : null,
+    friendUb ? api.get(`/journal?user_book_id=${friendUb.id}`) : null,
+    hasLetter(myUb) ? api.get(`/review-comments?user_book_id=${myUb.id}`) : null,
+    hasLetter(friendUb) ? api.get(`/review-comments?user_book_id=${friendUb.id}`) : null,
+  ]);
+  myUb = myFull; friendUb = friendFull;
+  const myJournal = myJ ? myJ.entries : [];
+  const friendJournal = friendJ ? friendJ.entries : [];
+  const myReviewComments = myRC ? myRC.comments : [];
+  const friendReviewComments = friendRC ? friendRC.comments : [];
   if (getRenderToken() !== myToken) return;
 
+  const refresh = () => renderBook(view, bookId, null, { quiet: true });
   const bothReadingSame = myUb && friendUb && myUb.status === 'lendo' && friendUb.status === 'lendo';
 
   function readerBlock(ub, user, isMine) {
@@ -58,6 +68,7 @@ export async function renderBook(view, bookId, focus) {
       </div>`;
   }
 
+  const scrollBefore = window.scrollY;
   view.innerHTML = `
     <button class="link-btn" id="back-btn">← voltar</button>
     <div class="book-detail-header">
@@ -166,34 +177,34 @@ export async function renderBook(view, bookId, focus) {
   view.querySelector('#back-btn').onclick = () => window.history.back();
 
   const addCoverBtn = view.querySelector('#add-cover');
-  if (addCoverBtn) addCoverBtn.onclick = () => openAddCoverModal(book, () => renderBook(view, bookId));
+  if (addCoverBtn) addCoverBtn.onclick = () => openAddCoverModal(book, () => refresh());
 
   const editBookBtn = view.querySelector('#edit-book-info');
-  if (editBookBtn) editBookBtn.onclick = () => openEditBookModal(book, () => renderBook(view, bookId));
+  if (editBookBtn) editBookBtn.onclick = () => openEditBookModal(book, () => refresh());
 
   const addBtn = view.querySelector('#add-to-shelf');
   if (addBtn) addBtn.onclick = async () => {
     try {
       const { user_book } = await api.post('/user-books', { book: { id: book.id }, status: 'quero_ler' });
       toast('Adicionado à sua estante!');
-      renderBook(view, bookId);
+      refresh();
     } catch (e) { toast(e.message); }
   };
 
   const updateBtn = view.querySelector('#update-progress');
-  if (updateBtn) updateBtn.onclick = () => openUpdateProgressModal(myUb, () => renderBook(view, bookId));
+  if (updateBtn) updateBtn.onclick = () => openUpdateProgressModal(myUb, () => refresh());
 
   const journalBtn = view.querySelector('#add-journal');
-  if (journalBtn) journalBtn.onclick = () => openJournalModal(myUb, () => renderBook(view, bookId));
+  if (journalBtn) journalBtn.onclick = () => openJournalModal(myUb, () => refresh());
 
   const reviewBtn = view.querySelector('#add-review');
-  if (reviewBtn) reviewBtn.onclick = () => openReviewModal(myUb, () => renderBook(view, bookId));
+  if (reviewBtn) reviewBtn.onclick = () => openReviewModal(myUb, () => refresh());
 
   view.querySelectorAll('[data-edit-date]').forEach((btn) => {
     btn.onclick = () => {
       const field = btn.dataset.editDate;
       const label = field === 'start_date' ? 'Data de início' : 'Data de término';
-      openEditDateModal(myUb, field, label, () => renderBook(view, bookId));
+      openEditDateModal(myUb, field, label, () => refresh());
     };
   });
 
@@ -202,7 +213,7 @@ export async function renderBook(view, bookId, focus) {
     try {
       const { user_book } = await api.patch(`/user-books/${myUb.id}`, { status: statusSelect.value });
       toast('Status atualizado!');
-      renderBook(view, bookId);
+      refresh();
     } catch (e) { toast(e.message); }
   };
 
@@ -225,16 +236,19 @@ export async function renderBook(view, bookId, focus) {
           <div class="journal-text">${entry.emoji ? entry.emoji + ' ' : ''}${escapeHtml(entry.text)}</div>
           ${commentsHtml(entry, state.currentUser.id)}
         </div></div>`;
-      attachCommentHandlers(view, () => renderBook(view, bookId));
+      attachCommentHandlers(view, () => refresh());
     };
   });
 
   const deleteReviewBtn = view.querySelector('#delete-review');
-  if (deleteReviewBtn) deleteReviewBtn.onclick = () => deleteReview(myUb, () => renderBook(view, bookId));
+  if (deleteReviewBtn) deleteReviewBtn.onclick = () => deleteReview(myUb, () => refresh());
 
-  attachCommentHandlers(view, () => renderBook(view, bookId));
-  attachJournalActionHandlers(view, myJournal, () => renderBook(view, bookId));
-  attachReviewCommentHandlers(view, () => renderBook(view, bookId, focus));
+  attachCommentHandlers(view, () => refresh());
+  attachJournalActionHandlers(view, myJournal, () => refresh());
+  attachReviewCommentHandlers(view, () => refresh());
+
+  // atualização silenciosa: continua exatamente no mesmo ponto da página
+  if (opts.quiet) window.scrollTo(0, scrollBefore);
 
   // Quando se chega aqui a partir de uma notificação (ex: "Bea comentou na carta de X"),
   // rola até o trecho certo e dá um destaque suave nele por alguns segundos. O setTimeout

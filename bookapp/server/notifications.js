@@ -3,7 +3,7 @@
 // cheia de notificações. Não existe uma tabela própria de notificações: cada evento é
 // derivado ao vivo das tabelas que já existem (journal_entries, comments, user_books), então
 // o "histórico" é sempre a atividade de verdade, sem duplicar dado.
-import db from './db.js';
+import db, { byIds } from './db.js';
 
 const MAX_EVENTS = 40;
 
@@ -11,18 +11,33 @@ const MAX_EVENTS = 40;
 // olhando. Cada evento tem um id estável (pra marcar como lido/dar deep-link) e diz pra
 // onde navegar quando a pessoa tocar nele.
 export async function buildEvents(otherUserId) {
-  const other = await db.get('SELECT * FROM users WHERE id = ?', [otherUserId]);
+  // Busca as quatro listas de uma vez e depois completa livro/anotação com poucas consultas
+  // em lote (antes era uma consulta por item — e isso roda a cada minuto pro sininho).
+  const [other, journalRows, commentRows, reviewCommentRows, ubRows] = await Promise.all([
+    db.get('SELECT * FROM users WHERE id = ?', [otherUserId]),
+    db.all('SELECT * FROM journal_entries WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
+    db.all('SELECT * FROM comments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
+    db.all('SELECT * FROM review_comments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
+    db.all('SELECT * FROM user_books WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
+  ]);
   if (!other) return [];
+
+  const commentedJournals = await byIds('journal_entries', commentRows.map((c) => c.journal_id));
+  const ubs = await byIds('user_books', [
+    ...journalRows.map((j) => j.user_book_id),
+    ...[...commentedJournals.values()].map((j) => j.user_book_id),
+    ...reviewCommentRows.map((rc) => rc.user_book_id),
+  ]);
+  for (const ub of ubRows) ubs.set(ub.id, ub);
+  const books = await byIds('books', [...ubs.values()].map((ub) => ub.book_id));
+  const bookOfUb = (ub) => (ub ? books.get(ub.book_id) : null);
+
   const events = [];
 
   // anotações do diário que ela escreveu
-  const journalRows = await db.all(
-    'SELECT * FROM journal_entries WHERE user_id = ? ORDER BY created_at DESC LIMIT ?',
-    [otherUserId, MAX_EVENTS],
-  );
   for (const j of journalRows) {
-    const ub = await db.get('SELECT * FROM user_books WHERE id = ?', [j.user_book_id]);
-    const book = ub ? await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]) : null;
+    const ub = ubs.get(j.user_book_id);
+    const book = bookOfUb(ub);
     events.push({
       id: `journal_${j.id}`,
       at: j.created_at,
@@ -34,14 +49,10 @@ export async function buildEvents(otherUserId) {
   }
 
   // comentários dela (no diário de qualquer uma das duas)
-  const commentRows = await db.all(
-    'SELECT * FROM comments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?',
-    [otherUserId, MAX_EVENTS],
-  );
   for (const c of commentRows) {
-    const journal = await db.get('SELECT * FROM journal_entries WHERE id = ?', [c.journal_id]);
-    const ub = journal ? await db.get('SELECT * FROM user_books WHERE id = ?', [journal.user_book_id]) : null;
-    const book = ub ? await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]) : null;
+    const journal = commentedJournals.get(c.journal_id);
+    const ub = journal ? ubs.get(journal.user_book_id) : null;
+    const book = bookOfUb(ub);
     events.push({
       id: `comment_${c.id}`,
       at: c.created_at,
@@ -53,13 +64,9 @@ export async function buildEvents(otherUserId) {
   }
 
   // comentários dela nas cartas/resenhas (de qualquer uma das duas)
-  const reviewCommentRows = await db.all(
-    'SELECT * FROM review_comments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?',
-    [otherUserId, MAX_EVENTS],
-  );
   for (const rc of reviewCommentRows) {
-    const ub = await db.get('SELECT * FROM user_books WHERE id = ?', [rc.user_book_id]);
-    const book = ub ? await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]) : null;
+    const ub = ubs.get(rc.user_book_id);
+    const book = bookOfUb(ub);
     events.push({
       id: `reviewcomment_${rc.id}`,
       at: rc.created_at,
@@ -71,12 +78,8 @@ export async function buildEvents(otherUserId) {
   }
 
   // livros marcados como lido, cartas escritas, ou progresso atualizado
-  const ubRows = await db.all(
-    'SELECT * FROM user_books WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?',
-    [otherUserId, MAX_EVENTS],
-  );
   for (const ub of ubRows) {
-    const book = await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]);
+    const book = books.get(ub.book_id);
     let message; let kind = 'status'; let focus = null;
     if (ub.status === 'lido' && (ub.review_text || ub.canva_url)) { message = `${other.name} escreveu uma carta sobre "${book?.title || 'um livro'}"`; kind = 'review'; focus = 'review'; }
     else if (ub.status === 'lido') { message = `${other.name} terminou "${book?.title || 'um livro'}"`; kind = 'finished'; }
@@ -98,9 +101,11 @@ export async function buildEvents(otherUserId) {
 
 // Devolve a lista já com `read` calculado a partir do last_seen_at de quem está olhando.
 export async function buildNotifications(viewerId, otherUserId) {
-  const viewer = await db.get('SELECT * FROM users WHERE id = ?', [viewerId]);
+  const [viewer, events] = await Promise.all([
+    db.get('SELECT * FROM users WHERE id = ?', [viewerId]),
+    buildEvents(otherUserId),
+  ]);
   const since = viewer?.last_seen_at || viewer?.created_at || new Date(0).toISOString();
-  const events = await buildEvents(otherUserId);
   const notifications = events.map((e) => ({ ...e, read: new Date(e.at) <= new Date(since) }));
   const unread_count = notifications.filter((n) => !n.read).length;
   return { notifications, unread_count };

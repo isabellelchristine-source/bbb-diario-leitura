@@ -21,9 +21,12 @@ export async function createSession(userId) {
 
 export async function getUserFromToken(token) {
   if (!token) return null;
-  const row = await db.get('SELECT user_id FROM sessions WHERE token = ?', [token]);
-  if (!row) return null;
-  return db.get('SELECT * FROM users WHERE id = ?', [row.user_id]);
+  // uma consulta só (antes eram duas, e isso roda em quase toda chamada do app)
+  const user = await db.get(
+    'SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.token = ?',
+    [token],
+  );
+  return user || null;
 }
 
 export async function destroySession(token) {
