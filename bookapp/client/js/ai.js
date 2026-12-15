@@ -71,9 +71,57 @@ export async function checkAiStatus() {
   }
 }
 
+// O celular grava em webm (Android/Chrome) ou m4a (iPhone), mas a lista oficial de formatos
+// que o Gemini aceita é WAV, MP3, AIFF, AAC, OGG e FLAC — webm e m4a às vezes eram recusados e
+// a carta não saía. Por isso, antes de mandar, convertemos o áudio pra WAV (mono, 16 kHz — a
+// mesma qualidade que o Gemini usa internamente, então não perde nada e fica leve).
+async function toWav16k(blob) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!Ctx || !OfflineCtx) throw new Error('sem suporte a conversão de áudio');
+  const ctx = new Ctx();
+  let decoded;
+  try {
+    decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+  } finally {
+    try { ctx.close(); } catch (e) { /* noop */ }
+  }
+  const rate = 16000;
+  const length = Math.max(1, Math.ceil(decoded.duration * rate));
+  const offline = new OfflineCtx(1, length, rate);
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offline.destination);
+  src.start();
+  const rendered = await offline.startRendering();
+  const samples = rendered.getChannelData(0);
+
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, str) => { for (let i = 0; i < str.length; i += 1) view.setUint8(off + i, str.charCodeAt(i)); };
+  writeStr(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); writeStr(8, 'WAVE');
+  writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeStr(36, 'data'); view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
 export async function draftLetterFromAudio(blob, format, bookId) {
-  const audio_base64 = await blobToBase64(blob);
-  const { text } = await api.post('/ai/draft-letter', { audio_base64, format, book_id: bookId });
+  let sendBlob = blob;
+  let sendFormat = format;
+  try {
+    sendBlob = await toWav16k(blob);
+    sendFormat = 'wav';
+  } catch (e) {
+    // se o navegador não conseguir converter, manda o original mesmo (às vezes funciona)
+    console.warn('não deu pra converter o áudio pra WAV, mandando o original:', e);
+  }
+  const audio_base64 = await blobToBase64(sendBlob);
+  const { text } = await api.post('/ai/draft-letter', { audio_base64, format: sendFormat, book_id: bookId });
   return text;
 }
 

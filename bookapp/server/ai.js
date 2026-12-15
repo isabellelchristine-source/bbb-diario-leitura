@@ -44,7 +44,27 @@ function extractOutputText(interaction) {
     const textPart = (step.content || []).find((c) => c.type === 'text');
     if (textPart?.text) return textPart.text;
   }
+  // formatos alternativos de resposta (versão antiga da API / atalho), por garantia
+  if (typeof interaction?.output_text === 'string' && interaction.output_text) return interaction.output_text;
+  const outputs = interaction?.outputs || [];
+  for (let i = outputs.length - 1; i >= 0; i -= 1) {
+    if (outputs[i]?.type === 'text' && outputs[i].text) return outputs[i].text;
+  }
   return null;
+}
+
+// Traduz o erro técnico do Gemini numa frase que dá pra entender no celular.
+function friendlyError(status, bodyText) {
+  const t = (bodyText || '').toLowerCase();
+  if (status === 400 && (t.includes('mime') || t.includes('audio') || t.includes('unsupported'))) {
+    return 'A IA não aceitou o formato desse áudio. Tenta gravar de novo — se continuar, avisa.';
+  }
+  if (status === 400 && t.includes('api key')) return 'A chave da IA (GEMINI_API_KEY) no Render parece inválida.';
+  if (status === 401 || status === 403) return 'A chave da IA (GEMINI_API_KEY) no Render foi recusada — pode ter expirado.';
+  if (status === 404) return `O modelo de IA configurado (${GEMINI_MODEL}) não foi encontrado.`;
+  if (status === 429) return 'A IA atingiu o limite de uso gratuito por agora. Tenta de novo daqui a alguns minutos.';
+  if (status >= 500) return 'O Gemini está instável agora. Tenta de novo em um minutinho.';
+  return `A IA respondeu com erro ${status}.`;
 }
 
 // context: { bookTitle, bookAuthor, recipientName, authorName }
@@ -64,22 +84,42 @@ export async function draftLetterWithAI(context, input) {
 
   // O Gemini às vezes devolve 503 ("alta demanda") por uns instantes só — tenta de novo
   // sozinho um par de vezes antes de desistir, pra não precisar a pessoa clicar de novo.
+  // Cada tentativa tem tempo máximo: antes, se o Gemini travasse, o botão ficava em
+  // "Escrevendo..." pra sempre.
   const MAX_ATTEMPTS = 3;
+  const TIMEOUT_MS = 90 * 1000;
   let res; let lastErrText = '';
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    res = await fetch(GEMINI_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': process.env.GEMINI_API_KEY,
-      },
-      body: JSON.stringify({ model: GEMINI_MODEL, input: promptInput }),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      res = await fetch(GEMINI_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': process.env.GEMINI_API_KEY,
+        },
+        body: JSON.stringify({ model: GEMINI_MODEL, input: promptInput }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      console.error(`[IA] tentativa ${attempt}: falha de conexão/tempo esgotado:`, e.name, e.message);
+      // tempo esgotado: não adianta tentar de novo na hora (só faria a pessoa esperar o triplo)
+      if (e.name === 'AbortError') {
+        throw new Error('A IA demorou demais pra responder. Tenta um áudio mais curto ou tenta de novo.');
+      }
+      if (attempt === MAX_ATTEMPTS) throw new Error('Não consegui falar com a IA agora. Tenta de novo em um minutinho.');
+      continue;
+    }
+    clearTimeout(timer);
     if (res.ok) break;
     lastErrText = await res.text().catch(() => '');
-    const retriable = res.status === 503 || res.status === 429;
+    // aparece nos "Logs" do Render — é por aqui que dá pra ver o motivo exato de um erro
+    console.error(`[IA] tentativa ${attempt}: Gemini respondeu ${res.status} (modelo ${GEMINI_MODEL}, formato ${input.format || 'texto'}):`, lastErrText.slice(0, 500));
+    const retriable = res.status === 503 || res.status === 429 || res.status === 500;
     if (!retriable || attempt === MAX_ATTEMPTS) {
-      throw new Error(`Gemini respondeu com erro ${res.status}: ${lastErrText.slice(0, 300)}`);
+      throw new Error(friendlyError(res.status, lastErrText));
     }
     await new Promise((r) => setTimeout(r, 1500 * attempt));
   }
@@ -89,6 +129,9 @@ export async function draftLetterWithAI(context, input) {
     throw new Error(`A IA não terminou de responder (status: ${interaction.status}) — tenta de novo.`);
   }
   const text = extractOutputText(interaction);
-  if (!text) throw new Error('a IA não devolveu nenhum texto — tenta de novo.');
+  if (!text) {
+    console.error('[IA] resposta sem texto:', JSON.stringify(interaction).slice(0, 500));
+    throw new Error('A IA não devolveu nenhum texto — tenta de novo.');
+  }
   return text.trim();
 }
