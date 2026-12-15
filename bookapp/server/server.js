@@ -15,6 +15,7 @@ import { buildNotifications } from './notifications.js';
 import { saveSubscription, removeSubscription, sendPushToUser, getVapidPublicKey, pushEnabled } from './push.js';
 import { draftLetterWithAI, aiEnabled } from './ai.js';
 import { buildWrapped } from './wrapped.js';
+import { markReadingDay, backfillReadingDays, getStreaks } from './streak.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLIENT_DIR = path.join(__dirname, '..', 'client');
@@ -411,6 +412,9 @@ const server = http.createServer(async (req, res) => {
       values.push(row.id);
       await db.run(`UPDATE user_books SET ${updates.join(', ')} WHERE id = ?`, values);
       const updated = await db.get('SELECT * FROM user_books WHERE id = ?', [row.id]);
+      // conta pro dia de leitura (sequência): mudou a página ou terminou o livro
+      const pageMoved = body.current_page !== undefined && Number(body.current_page) !== Number(row.current_page);
+      if (pageMoved || (body.status === 'lido' && row.status !== 'lido')) await markReadingDay(user.id);
       // se a carta foi apagada de vez (nem texto nem link do Canva sobraram), os comentários
       // dela também não fazem mais sentido — sem isso, ficariam "pendurados" sem carta pra pertencer.
       if (!updated.review_text && !updated.canva_url) {
@@ -474,6 +478,7 @@ const server = http.createServer(async (req, res) => {
         [id, body.user_book_id, user.id, body.text, body.emoji || '', body.page ?? ub.current_page, nowIso()],
       );
       const row = await db.get('SELECT * FROM journal_entries WHERE id = ?', [id]);
+      await markReadingDay(user.id);
       const jBook = await db.get('SELECT * FROM books WHERE id = ?', [ub.book_id]);
       notifyOthers(user, {
         title: `${user.name} escreveu no diário 💭`,
@@ -680,6 +685,88 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { stats });
     }
 
+    // ---------- SEQUÊNCIA DE LEITURA ----------
+    if (pathname === '/api/streaks' && method === 'GET') {
+      return sendJson(res, 200, { streaks: await getStreaks() });
+    }
+
+    // ---------- INDICAÇÕES DE LIVRO (uma pra outra) ----------
+    if (pathname === '/api/recommendations' && method === 'GET') {
+      const user = await requireAuth(req, res); if (!user) return;
+      const [received, sent] = await Promise.all([
+        db.all('SELECT * FROM recommendations WHERE to_user_id = ? ORDER BY created_at DESC LIMIT 30', [user.id]),
+        db.all('SELECT * FROM recommendations WHERE from_user_id = ? ORDER BY created_at DESC LIMIT 30', [user.id]),
+      ]);
+      const all = [...received, ...sent];
+      const [books, users] = await Promise.all([
+        byIds('books', all.map((r) => r.book_id)),
+        byIds('users', all.flatMap((r) => [r.from_user_id, r.to_user_id])),
+      ]);
+      const full = (r) => ({ ...r, book: books.get(r.book_id), from: publicUser(users.get(r.from_user_id)), to: publicUser(users.get(r.to_user_id)) });
+      return sendJson(res, 200, { received: received.map(full), sent: sent.map(full) });
+    }
+
+    if (pathname === '/api/recommendations' && method === 'POST') {
+      const user = await requireAuth(req, res); if (!user) return;
+      const body = await readBody(req);
+      if (!body.book_id) return sendJson(res, 400, { error: 'informe o livro' });
+      const book = await db.get('SELECT * FROM books WHERE id = ?', [body.book_id]);
+      if (!book) return sendJson(res, 404, { error: 'livro não encontrado' });
+      const others = await db.all('SELECT * FROM users WHERE id != ?', [user.id]);
+      const to = body.to_user_id ? others.find((o) => o.id === body.to_user_id) : (others.length === 1 ? others[0] : null);
+      if (!to) return sendJson(res, 400, { error: 'pra quem é a indicação?' });
+      const dup = await db.get(
+        "SELECT id FROM recommendations WHERE from_user_id = ? AND to_user_id = ? AND book_id = ? AND status = 'pending'",
+        [user.id, to.id, book.id],
+      );
+      if (dup) return sendJson(res, 409, { error: `Você já indicou esse livro pra ${to.name} 💌` });
+      const id = newId('rec');
+      const now = nowIso();
+      const note = String(body.note || '').trim().slice(0, 500);
+      await db.run(
+        'INSERT INTO recommendations (id, from_user_id, to_user_id, book_id, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [id, user.id, to.id, book.id, note, 'pending', now, now],
+      );
+      sendPushToUser(to.id, {
+        title: `${user.name} te indicou um livro 💌`,
+        body: `"${book.title}"${note ? ` — ${note.slice(0, 90)}` : ''}`,
+        url: '/#/home',
+      }).catch((e) => console.error('erro ao notificar indicação:', e.message || e));
+      return sendJson(res, 201, { recommendation: await db.get('SELECT * FROM recommendations WHERE id = ?', [id]) });
+    }
+
+    const recMatch = pathname.match(/^\/api\/recommendations\/([^/]+)$/);
+    if (recMatch && method === 'PATCH') {
+      const user = await requireAuth(req, res); if (!user) return;
+      const rec = await db.get('SELECT * FROM recommendations WHERE id = ?', [recMatch[1]]);
+      if (!rec) return sendJson(res, 404, { error: 'indicação não encontrada' });
+      if (rec.to_user_id !== user.id) return sendJson(res, 403, { error: 'essa indicação não é pra você' });
+      const body = await readBody(req);
+      if (!['added', 'dismissed'].includes(body.status)) return sendJson(res, 400, { error: 'status inválido' });
+      let userBook = null;
+      if (body.status === 'added') {
+        userBook = await db.get('SELECT * FROM user_books WHERE user_id = ? AND book_id = ?', [user.id, rec.book_id]);
+        if (!userBook) {
+          const ubId = newId('ub');
+          const now = nowIso();
+          await db.run(
+            `INSERT INTO user_books (id, user_id, book_id, status, current_page, start_date, finish_date, goal_date, rating, review_text, favorite, personal_comment, created_at, updated_at)
+            VALUES (?, ?, ?, 'quero_ler', 0, NULL, NULL, NULL, NULL, '', 0, '', ?, ?)`,
+            [ubId, user.id, rec.book_id, now, now],
+          );
+          userBook = await db.get('SELECT * FROM user_books WHERE id = ?', [ubId]);
+        }
+        const book = await db.get('SELECT title FROM books WHERE id = ?', [rec.book_id]);
+        sendPushToUser(rec.from_user_id, {
+          title: `${user.name} gostou da sua indicação 📚`,
+          body: `"${book?.title || 'O livro'}" foi pra estante dela`,
+          url: `/#/book/${rec.book_id}`,
+        }).catch((e) => console.error('erro ao notificar indicação:', e.message || e));
+      }
+      await db.run('UPDATE recommendations SET status = ?, updated_at = ? WHERE id = ?', [body.status, nowIso(), rec.id]);
+      return sendJson(res, 200, { recommendation: await db.get('SELECT * FROM recommendations WHERE id = ?', [rec.id]), user_book: userBook });
+    }
+
     // ---------- RETROSPECTIVA DO ANO ----------
     if (pathname === '/api/wrapped' && method === 'GET') {
       const user = await requireAuth(req, res); if (!user) return;
@@ -816,6 +903,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 initDb()
+  .then(() => backfillReadingDays().catch((e) => console.error('erro ao preencher sequência:', e.message || e)))
   .then(() => {
     server.listen(PORT, () => {
       console.log(`📚 Servidor rodando em http://localhost:${PORT}`);

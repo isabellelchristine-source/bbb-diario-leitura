@@ -13,12 +13,13 @@ const MAX_EVENTS = 40;
 export async function buildEvents(otherUserId) {
   // Busca as quatro listas de uma vez e depois completa livro/anotação com poucas consultas
   // em lote (antes era uma consulta por item — e isso roda a cada minuto pro sininho).
-  const [other, journalRows, commentRows, reviewCommentRows, ubRows] = await Promise.all([
+  const [other, journalRows, commentRows, reviewCommentRows, ubRows, recRows] = await Promise.all([
     db.get('SELECT * FROM users WHERE id = ?', [otherUserId]),
     db.all('SELECT * FROM journal_entries WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
     db.all('SELECT * FROM comments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
     db.all('SELECT * FROM review_comments WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
     db.all('SELECT * FROM user_books WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
+    db.all('SELECT * FROM recommendations WHERE from_user_id = ? ORDER BY created_at DESC LIMIT ?', [otherUserId, MAX_EVENTS]),
   ]);
   if (!other) return [];
 
@@ -29,7 +30,7 @@ export async function buildEvents(otherUserId) {
     ...reviewCommentRows.map((rc) => rc.user_book_id),
   ]);
   for (const ub of ubRows) ubs.set(ub.id, ub);
-  const books = await byIds('books', [...ubs.values()].map((ub) => ub.book_id));
+  const books = await byIds('books', [...[...ubs.values()].map((ub) => ub.book_id), ...recRows.map((r) => r.book_id)]);
   const bookOfUb = (ub) => (ub ? books.get(ub.book_id) : null);
 
   const events = [];
@@ -92,6 +93,19 @@ export async function buildEvents(otherUserId) {
       message,
       bookId: ub.book_id,
       focus,
+    });
+  }
+
+  // livros que ela indicou
+  for (const r of recRows) {
+    const book = books.get(r.book_id);
+    events.push({
+      id: `rec_${r.id}`,
+      at: r.created_at,
+      kind: 'recommendation',
+      message: `${other.name} te indicou "${book?.title || 'um livro'}" 💌${r.note ? ` — ${r.note.slice(0, 80)}` : ''}`,
+      bookId: r.book_id,
+      focus: null,
     });
   }
 

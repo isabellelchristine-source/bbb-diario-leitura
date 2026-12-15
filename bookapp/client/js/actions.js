@@ -1063,3 +1063,37 @@ export function openEditBookModal(book, onDone) {
     },
   });
 }
+
+
+// Indicar um livro pra amiga, com um bilhetinho opcional (o 🎤 aparece no bilhete também).
+export function openRecommendModal(book, friend, onDone) {
+  openModal(`
+    <h3>💌 Indicar pra ${escapeHtml(friend.name)}</h3>
+    <p class="muted mt-0">${escapeHtml(book.title || '')}${book.author ? ` · ${escapeHtml(book.author)}` : ''}</p>
+    <div class="field">
+      <label>Bilhetinho (opcional)</label>
+      <textarea id="f-text" maxlength="500" placeholder="Você PRECISA ler isso, confia 😭"></textarea>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="f-cancel">Cancelar</button>
+      <button class="btn btn-primary btn-block" id="f-save">Enviar indicação</button>
+    </div>
+  `, {
+    onMount: (modal) => {
+      modal.querySelector('#f-cancel').onclick = closeModal;
+      const saveBtn = modal.querySelector('#f-save');
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        try {
+          await api.post('/recommendations', { book_id: book.id, to_user_id: friend.id, note: modal.querySelector('#f-text').value.trim() });
+          closeModal();
+          toast(`Indicação enviada pra ${friend.name}! 💌`);
+          onDone && onDone();
+        } catch (e) {
+          toast(e.message);
+          saveBtn.disabled = false;
+        }
+      };
+    },
+  });
+}

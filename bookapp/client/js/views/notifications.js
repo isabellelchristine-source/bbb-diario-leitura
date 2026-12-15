@@ -14,6 +14,7 @@ const KIND_ICON = {
   finished: '✅',
   progress: '📖',
   status: '📚',
+  recommendation: '🎁',
 };
 
 export async function renderNotifications(view) {

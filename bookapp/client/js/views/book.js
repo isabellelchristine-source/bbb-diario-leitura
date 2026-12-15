@@ -3,7 +3,7 @@ import { bookCoverHtml, progressHtml, starsHtml, escapeHtml, formatDate, timeAgo
 import { state, STATUS_META } from '../state.js';
 import { navigate, getRenderToken } from '../router.js';
 import {
-  openUpdateProgressModal, openJournalModal, openReviewModal, openAddCoverModal, openEditDateModal, openEditBookModal,
+  openUpdateProgressModal, openJournalModal, openReviewModal, openRecommendModal, openAddCoverModal, openEditDateModal, openEditBookModal,
   attachCommentHandlers, attachJournalActionHandlers, attachReviewCommentHandlers, deleteReview,
 } from '../actions.js';
 
@@ -85,6 +85,7 @@ export async function renderBook(view, bookId, focus, opts = {}) {
     </div>
 
     ${!myUb ? `<button class="btn btn-primary btn-block" id="add-to-shelf">+ Adicionar à minha estante</button>` : ''}
+    ${friend && !friendUb ? `<button class="btn btn-ghost btn-block" id="recommend-book" style="margin-top:10px">💌 Indicar pra ${escapeHtml(friend.name)}</button>` : ''}
 
     ${bothReadingSame ? `
       <div class="card together-card">
@@ -190,6 +191,9 @@ export async function renderBook(view, bookId, focus, opts = {}) {
       refresh();
     } catch (e) { toast(e.message); }
   };
+
+  const recommendBtn = view.querySelector('#recommend-book');
+  if (recommendBtn) recommendBtn.onclick = () => openRecommendModal(book, friend);
 
   const updateBtn = view.querySelector('#update-progress');
   if (updateBtn) updateBtn.onclick = () => openUpdateProgressModal(myUb, () => refresh());

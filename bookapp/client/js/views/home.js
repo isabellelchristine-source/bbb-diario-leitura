@@ -66,9 +66,12 @@ export async function renderHome(view, opts = {}) {
   // em vez de piscar "carregando..." e voltar pro topo.
   if (!opts.quiet) view.innerHTML = `<p class="muted" style="text-align:center;padding:40px 0">carregando seu feed... 📖</p>`;
 
-  const [feed, myBooks] = await Promise.all([
+  const [feed, myBooks, recs, streakData] = await Promise.all([
     api.get('/feed'),
     api.get(`/user-books?user_id=${state.currentUser.id}`),
+    // extras: se falharem, a Home abre do mesmo jeito
+    api.get('/recommendations').catch(() => ({ received: [] })),
+    api.get('/streaks').catch(() => ({ streaks: [] })),
   ]);
   // Se já saiu dessa aba antes dessas chamadas terminarem, não escreve conteúdo
   // antigo por cima da tela que a pessoa está vendo agora.
@@ -109,6 +112,57 @@ export async function renderHome(view, opts = {}) {
       </div>`;
   }
 
+  const pendingRecs = (recs.received || []).filter((r) => r.status === 'pending');
+  function recsHtml() {
+    if (!pendingRecs.length) return '';
+    return `
+      <div class="section-title mt-0">🎁 Indicações pra você</div>
+      ${pendingRecs.map((r) => `
+        <div class="card rec-card" data-rec="${r.id}">
+          <div class="rec-cover" data-action="view-book" data-book="${r.book_id}">${bookCoverHtml(r.book)}</div>
+          <div class="rec-body">
+            <div class="muted" style="font-size:0.8rem"><strong>${escapeHtml(r.from?.name || '')}</strong> te indicou · ${timeAgo(r.created_at)}</div>
+            <div class="rec-title" data-action="view-book" data-book="${r.book_id}">${escapeHtml(r.book?.title || '')}</div>
+            ${r.book?.author ? `<div class="muted" style="font-size:0.82rem">${escapeHtml(r.book.author)}</div>` : ''}
+            ${r.note ? `<div class="rec-note">“${escapeHtml(r.note)}”</div>` : ''}
+            <div class="rec-actions">
+              <button class="btn btn-primary btn-sm" data-rec-add="${r.id}">📚 Quero ler</button>
+              <button class="btn btn-ghost btn-sm" data-rec-dismiss="${r.id}">Agora não</button>
+            </div>
+          </div>
+        </div>`).join('')}`;
+  }
+
+  // Sequência de leitura (tipo Duolingo): dias seguidos em que cada uma leu. Sem placar.
+  const WEEKDAYS = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'];
+  function streakHtml() {
+    const mine = (streakData.streaks || []).find((x) => x.user_id === state.currentUser.id);
+    if (!mine) return '';
+    const friendStreak = friendReading ? (streakData.streaks || []).find((x) => x.user_id === friendReading.user.id) : null;
+    let msg;
+    if (!mine.current) msg = 'Atualize a página ou escreva no diário hoje pra começar uma sequência 📖';
+    else if (!mine.read_today) msg = 'Leia um pouquinho hoje pra não perder a sequência ✨';
+    else msg = mine.current >= mine.best && mine.current > 1 ? 'Sua maior sequência até hoje! 🎉' : 'Leitura de hoje registrada 💜';
+    return `
+      <div class="card streak-card">
+        <div class="streak-top">
+          <div class="streak-flame${mine.current ? '' : ' off'}">🔥</div>
+          <div>
+            <div class="streak-num">${mine.current === 1 ? '1 dia de leitura' : `${mine.current} dias seguidos`}</div>
+            <div class="muted" style="font-size:0.8rem">${msg}</div>
+          </div>
+        </div>
+        <div class="streak-week">
+          ${mine.week.map((d, i) => {
+            const wd = WEEKDAYS[new Date(`${d.day}T12:00:00Z`).getUTCDay()];
+            const isToday = i === mine.week.length - 1;
+            return `<div class="streak-day${d.read ? ' read' : ''}${isToday ? ' today' : ''}"><span class="dot">${d.read ? '✓' : ''}</span><span class="wd">${wd}</span></div>`;
+          }).join('')}
+        </div>
+        ${friendStreak ? `<p class="muted mb-0" style="font-size:0.78rem;margin-top:10px">${escapeHtml(friendReading.user.name)}: ${friendStreak.current ? `🔥 ${friendStreak.current === 1 ? '1 dia de leitura' : `${friendStreak.current} dias seguidos`}` : 'sem sequência agora'}${mine.best > 1 ? ` · seu recorde: ${mine.best} dias` : ''}</p>` : (mine.best > 1 ? `<p class="muted mb-0" style="font-size:0.78rem;margin-top:10px">Seu recorde: ${mine.best} dias</p>` : '')}
+      </div>`;
+  }
+
   const together = feed.reading.filter((r) => r.books.length).length >= 2
     && myReading && friendReading && myReading.books.length && friendReading.books.length
     && myReading.books[0].book_id === friendReading.books[0].book_id;
@@ -119,7 +173,9 @@ export async function renderHome(view, opts = {}) {
         <div class="wb-emoji">🎁</div>
         <div><div class="wb-title">Retrospectiva ${wrappedYear()}</div><div class="wb-sub">O ano de vocês em livros — toque pra ver ✨</div></div>
       </div>` : ''}
+    ${recsHtml()}
     ${heroHtml(myReading, true)}
+    ${streakHtml()}
     ${heroHtml(friendReading, false)}
 
     ${together ? `
@@ -168,6 +224,18 @@ export async function renderHome(view, opts = {}) {
     };
   });
   view.querySelector('[data-open-wrapped]')?.addEventListener('click', () => navigate('/wrapped'));
+  view.querySelectorAll('[data-rec-add], [data-rec-dismiss]').forEach((btn) => {
+    btn.onclick = async () => {
+      const adding = Boolean(btn.dataset.recAdd);
+      const id = btn.dataset.recAdd || btn.dataset.recDismiss;
+      btn.disabled = true;
+      try {
+        await api.patch(`/recommendations/${id}`, { status: adding ? 'added' : 'dismissed' });
+        toast(adding ? 'Foi pra sua lista de Quero ler! 📚' : 'Tudo bem, fica pra outra hora.');
+        refresh();
+      } catch (e) { toast(e.message); btn.disabled = false; }
+    };
+  });
   view.querySelectorAll('[data-action="view-book"]').forEach((el) => {
     el.style.cursor = 'pointer';
     el.onclick = () => navigate(`/book/${el.dataset.book}`);

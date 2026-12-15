@@ -204,6 +204,30 @@ CREATE TABLE IF NOT EXISTS review_comments (
   FOREIGN KEY(user_id) REFERENCES users(id)
 );
 
+-- Dias em que cada uma leu (atualizou página, escreveu no diário ou terminou um livro) —
+-- usado pra sequência de leitura. Uma linha por pessoa por dia.
+CREATE TABLE IF NOT EXISTS reading_days (
+  user_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  PRIMARY KEY (user_id, day)
+);
+
+-- Indicações de livro de uma pra outra, com bilhetinho opcional.
+-- status: 'pending' (esperando resposta), 'added' (foi pra estante), 'dismissed' (agora não).
+CREATE TABLE IF NOT EXISTS recommendations (
+  id TEXT PRIMARY KEY,
+  from_user_id TEXT NOT NULL,
+  to_user_id TEXT NOT NULL,
+  book_id TEXT NOT NULL,
+  note TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(from_user_id) REFERENCES users(id),
+  FOREIGN KEY(to_user_id) REFERENCES users(id),
+  FOREIGN KEY(book_id) REFERENCES books(id)
+);
+
 -- Inscrições de notificação push (uma por navegador/celular em que a pessoa autorizou).
 -- Uma mesma usuária pode ter mais de uma linha aqui (ex: celular + computador).
 CREATE TABLE IF NOT EXISTS push_subscriptions (
