@@ -2,6 +2,7 @@ import { api } from '../api.js';
 import { avatarHtml, bookCoverHtml, shelfCoverHtml, progressHtml, timeAgo, escapeHtml, toast, commentsHtml, journalActionsHtml } from '../components.js';
 import { state } from '../state.js';
 import { navigate, getRenderToken } from '../router.js';
+import { wrappedYear, isWrappedSeason } from './wrapped.js';
 import { openUpdateProgressModal, openJournalModal, attachCommentHandlers, attachJournalActionHandlers } from '../actions.js';
 
 function spoilerBlocked(entry, myBookMap) {
@@ -114,6 +115,10 @@ export async function renderHome(view, opts = {}) {
 
   const scrollBefore = window.scrollY;
   view.innerHTML = `
+    ${isWrappedSeason() ? `<div class="wrapped-banner" data-open-wrapped>
+        <div class="wb-emoji">🎁</div>
+        <div><div class="wb-title">Retrospectiva ${wrappedYear()}</div><div class="wb-sub">O ano de vocês em livros — toque pra ver ✨</div></div>
+      </div>` : ''}
     ${heroHtml(myReading, true)}
     ${heroHtml(friendReading, false)}
 
@@ -162,6 +167,7 @@ export async function renderHome(view, opts = {}) {
       openJournalModal(ub, () => refresh());
     };
   });
+  view.querySelector('[data-open-wrapped]')?.addEventListener('click', () => navigate('/wrapped'));
   view.querySelectorAll('[data-action="view-book"]').forEach((el) => {
     el.style.cursor = 'pointer';
     el.onclick = () => navigate(`/book/${el.dataset.book}`);

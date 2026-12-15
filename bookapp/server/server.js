@@ -14,6 +14,7 @@ import { searchGoogleBooks, searchOpenLibrary } from './bookSources.js';
 import { buildNotifications } from './notifications.js';
 import { saveSubscription, removeSubscription, sendPushToUser, getVapidPublicKey, pushEnabled } from './push.js';
 import { draftLetterWithAI, aiEnabled } from './ai.js';
+import { buildWrapped } from './wrapped.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLIENT_DIR = path.join(__dirname, '..', 'client');
@@ -677,6 +678,13 @@ const server = http.createServer(async (req, res) => {
       stats.best_book = lightenUserBook(redactReview(stats.best_book, viewer?.id));
       stats.worst_book = lightenUserBook(redactReview(stats.worst_book, viewer?.id));
       return sendJson(res, 200, { stats });
+    }
+
+    // ---------- RETROSPECTIVA DO ANO ----------
+    if (pathname === '/api/wrapped' && method === 'GET') {
+      const user = await requireAuth(req, res); if (!user) return;
+      const year = Number(url.searchParams.get('year')) || new Date().getFullYear();
+      return sendJson(res, 200, await buildWrapped(year, user.id));
     }
 
     // ---------- FEED (home) ----------

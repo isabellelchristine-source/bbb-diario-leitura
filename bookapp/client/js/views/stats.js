@@ -3,6 +3,7 @@ import { escapeHtml, bookCoverHtml, starsHtml } from '../components.js';
 import { state } from '../state.js';
 import { navigate, getRenderToken } from '../router.js';
 import { openGoalModal } from '../actions.js';
+import { wrappedYear } from './wrapped.js';
 
 const MONTHS = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
@@ -37,6 +38,10 @@ export async function renderStats(view) {
 
   view.innerHTML = `
     <h2 class="mt-0">📊 Estatísticas</h2>
+    ${`<div class="wrapped-banner" data-open-wrapped>
+        <div class="wb-emoji">🎁</div>
+        <div><div class="wb-title">Retrospectiva ${wrappedYear()}</div><div class="wb-sub">O ano de vocês em livros — toque pra ver ✨</div></div>
+      </div>`}
 
     <div class="stat-grid">
       <div class="stat-box"><div class="num">${stats.total_read}</div><div class="label">Livros lidos</div></div>
@@ -94,6 +99,7 @@ export async function renderStats(view) {
     </div>` : ''}
   `;
 
+  view.querySelector('[data-open-wrapped]')?.addEventListener('click', () => navigate('/wrapped'));
   view.querySelector('#edit-goal').onclick = () => openGoalModal(goalTarget, () => renderStats(view));
   view.querySelectorAll('[data-book]').forEach((el) => {
     el.onclick = () => navigate(`/book/${el.dataset.book}`);

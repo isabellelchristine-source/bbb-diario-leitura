@@ -7,6 +7,7 @@ import { renderProfile } from './views/profile.js';
 import { renderBook } from './views/book.js';
 import { renderStats } from './views/stats.js';
 import { renderNotifications } from './views/notifications.js';
+import { renderWrapped } from './views/wrapped.js';
 import { api } from './api.js';
 import { toast } from './components.js';
 import { initDictation } from './dictation.js';
@@ -93,6 +94,7 @@ function renderShell() {
   });
   addRoute('/book/:bookId', async (params, query) => renderBook(view, params.bookId, query?.get('focus') || null));
   addRoute('/stats', async () => renderStats(view));
+  addRoute('/wrapped', async (_, query) => renderWrapped(view, query));
 
   function updateActiveNav() {
     const path = currentPath();
